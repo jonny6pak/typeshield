@@ -2,9 +2,31 @@
 set -euo pipefail
 
 PLIST="$HOME/Library/LaunchAgents/com.typeshield.agent.plist"
+LABEL="com.typeshield.agent"
 UID_NUM="$(id -u)"
+DOMAIN="gui/$UID_NUM"
 
-launchctl bootout "gui/$UID_NUM" "$PLIST" >/dev/null 2>&1 || true
-rm -f "$PLIST"
+if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+  if output="$(launchctl bootout "$DOMAIN/$LABEL" 2>&1)"; then
+    :
+  else
+    status=$?
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      echo "Could not unload TypeShield LaunchAgent." >&2
+      echo "  Service label: $LABEL" >&2
+      echo "  Executable: $(plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null || echo '(unavailable)')" >&2
+      echo "  Exit status: $status" >&2
+      echo "  launchctl output: $output" >&2
+      echo "Inspect with: launchctl print $DOMAIN/$LABEL" >&2
+      exit "$status"
+    fi
+  fi
+fi
 
-echo "Removed TypeShield LaunchAgent. Binary is unchanged."
+if [ -e "$PLIST" ]; then
+  rm -f "$PLIST"
+  echo "Removed TypeShield LaunchAgent plist: $PLIST"
+else
+  echo "TypeShield LaunchAgent plist is already absent."
+fi
+echo "Binary is unchanged."

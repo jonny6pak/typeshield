@@ -14,7 +14,7 @@ It works by monitoring keyboard activity at the HID level and temporarily suppre
 * Optional cursor lock mode for aggressive palm-drag prevention
 * Optional cursor freeze mode
 * LaunchAgent support for automatic startup
-* Sleep/wake recovery helpers
+* Optional login/recovery helper scripts
 * Low resource usage
 * No menu bar application required
 
@@ -51,7 +51,7 @@ typeshield --version
 Run TypeShield manually:
 
 ```bash
-typeshield --block-ms 300 --grace-ms 45 --lock-cursor
+typeshield --block-ms 250 --grace-ms 45 --lock-cursor
 ```
 
 ### Recommended Settings
@@ -59,7 +59,7 @@ typeshield --block-ms 300 --grace-ms 45 --lock-cursor
 The current recommended configuration is:
 
 ```bash
-typeshield --block-ms 300 --grace-ms 45 --lock-cursor
+typeshield --block-ms 250 --grace-ms 45 --lock-cursor
 ```
 
 This provides strong protection against palm drags while remaining responsive during normal trackpad use.
@@ -69,7 +69,7 @@ This provides strong protection against palm drags while remaining responsive du
 For debugging:
 
 ```bash
-typeshield --block-ms 300 --grace-ms 45 --lock-cursor --verbose
+typeshield --block-ms 250 --grace-ms 45 --lock-cursor --verbose
 ```
 
 ## Command Line Options
@@ -109,10 +109,19 @@ Install the LaunchAgent:
 scripts/install-launchagent
 ```
 
-Verify:
+The installer validates the plist and executable, uses absolute log paths, and
+checks whether the service is already registered before bootstrapping it. If a
+LaunchAgent plist already exists, the installer leaves it untouched so any
+user-configured command-line arguments are preserved. Edit that plist directly
+to change the arguments, then run `scripts/typeshieldctl restart`.
+
+Manage the service:
 
 ```bash
-launchctl print gui/$(id -u)/com.typeshield.agent | head -n 40
+scripts/typeshieldctl status
+scripts/typeshieldctl stop
+scripts/typeshieldctl start
+scripts/typeshieldctl restart
 ```
 
 Remove:
@@ -134,20 +143,85 @@ inside `StandardOutPath` or `StandardErrorPath`.
 
 The included LaunchAgent template uses a placeholder (`__HOME__`) and the installation script automatically replaces it with the correct path.
 
-## Sleep/Wake Recovery
+### LaunchAgent verification procedure
 
-Optional helper agents are available for systems that occasionally lose event taps after sleep:
+Run this procedure from the repository root in a logged-in macOS GUI session.
+The start/stop steps affect the current user's TypeShield service.
+
+1. Confirm `/usr/local/bin/typeshield` is executable and that Input Monitoring
+   permission has been granted. Install the LaunchAgent with
+   `scripts/install-launchagent`.
+2. Run `scripts/install-launchagent` again. It should report that the service
+   is already registered (or skip bootstrap) without a duplicate-registration
+   failure. Check `scripts/typeshieldctl status` and confirm the configured
+   arguments remain `--block-ms 250 --grace-ms 45 --lock-cursor`.
+3. Run `scripts/typeshieldctl stop`; status should say the service is not
+   registered. Run `scripts/typeshieldctl start`; status should report a
+   running PID and the service should work.
+4. Run `scripts/typeshieldctl restart`; confirm status reports a running PID
+   afterward. Check `~/Library/Logs/typeshield.err.log` if startup fails.
+5. Log out and back in, then confirm with
+   `scripts/typeshieldctl status` or
+   `launchctl print gui/$(id -u)/com.typeshield.agent`.
+6. Reboot macOS and repeat the status check. TypeShield should start at login.
+7. Test sleep and wake with the normal service first. The optional onwake helper
+   is a login-time `RunAtLoad` action, not a guaranteed macOS wake notification;
+   opt in with `extras/install.sh --enable-onwake` only if it addresses an
+   observed issue.
+8. To exercise registration failure without touching the core service, create
+   a valid plist with a unique label but no `ProgramArguments`, then submit
+   just that test job:
+
+   ```bash
+   test_plist="$(mktemp -t typeshield-registration-test)"
+   cat > "$test_plist" <<'EOF'
+   <?xml version="1.0" encoding="UTF-8"?>
+   <plist version="1.0"><dict>
+     <key>Label</key><string>com.typeshield.registration-test</string>
+   </dict></plist>
+   EOF
+   if launchctl bootstrap "gui/$(id -u)" "$test_plist"; then
+     echo "Unexpectedly accepted the incomplete test job."
+     launchctl bootout "gui/$(id -u)/com.typeshield.registration-test"
+   else
+     bootstrap_status=$?
+     echo "Expected registration failure; exit status: $bootstrap_status"
+   fi
+   rm -f "$test_plist"
+   ```
+
+   Confirm the core service still reports its original state. Also validate a
+   copy with a syntax error using `plutil -lint`. For real failures, inspect:
+
+   ```bash
+   launchctl print gui/$(id -u)/com.typeshield.agent
+   launchctl print-disabled gui/$(id -u)
+   plutil -lint ~/Library/LaunchAgents/com.typeshield.agent.plist
+   tail -n 100 ~/Library/Logs/typeshield.err.log
+   ```
+
+   Do not infer plist corruption from launchctl error 5 alone. Recover by
+   correcting the identified issue, validating the plist, then running
+   `scripts/typeshieldctl start`; use `scripts/install-launchagent` only when
+   the plist itself is missing.
+
+## Optional Recovery Helpers
+
+The main LaunchAgent uses `KeepAlive` and starts at login. Optional helpers are
+not required for normal operation. The onwake helper runs at login rather than
+being triggered by sleep/wake notifications. The auto-restart helper polls
+every five seconds and scans log history; it remains opt-in because that scan
+can cause unnecessary restarts:
 
 ```bash
 extras/install.sh
 ```
 
-These helpers can:
+To also install the auto-restart helper, explicitly opt in after testing:
 
-* Restart TypeShield periodically if it stops running
-* Restart TypeShield after wake from sleep
-
-These helpers are optional and are not required for normal operation.
+```bash
+extras/install.sh --enable-auto-restart
+```
 
 ## Permissions
 
@@ -190,7 +264,7 @@ tail -f ~/Library/Logs/typeshield.err.log
 Use cursor lock mode:
 
 ```bash
-typeshield --block-ms 300 --grace-ms 45 --lock-cursor
+typeshield --block-ms 250 --grace-ms 45 --lock-cursor
 ```
 
 ### TypeShield Stops Working After Sleep
@@ -201,12 +275,16 @@ Install the optional wake recovery helper:
 extras/install.sh
 ```
 
+The extras installer installs no helpers by default. Opt in to onwake with
+`extras/install.sh --enable-onwake`, or to auto-restart with
+`extras/install.sh --enable-auto-restart`.
+
 ### Rebuild After Updating Source
 
 ```bash
 swift build -c release
 sudo cp .build/release/TypeShield /usr/local/bin/typeshield
-typeshieldctl restart
+scripts/typeshieldctl restart
 ```
 
 ## Project Structure
@@ -240,4 +318,3 @@ You are free to use, modify, and redistribute this software under the terms of t
 If you modify TypeShield and make it available to users over a network, the AGPL requires that you also make the corresponding source code available under the same license.
 
 See the included `LICENSE` file for the full license text.
-

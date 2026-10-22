@@ -15,6 +15,7 @@ for label in com.typeshield.autorestart-smart com.typeshield.onwake; do
 done
 
 rm -f "$HOME/Library/Scripts/typeshield-auto-restart.sh" \
-      "$HOME/Library/Scripts/typeshield-on-wake.sh"
+      "$HOME/Library/Scripts/typeshield-on-wake.sh" \
+      "$HOME/Library/Scripts/typeshieldctl"
 
 echo "Removed extras. TypeShield core agent is unchanged."

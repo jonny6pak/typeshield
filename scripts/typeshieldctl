@@ -3,6 +3,8 @@ set -euo pipefail
 
 PLIST="$HOME/Library/LaunchAgents/com.typeshield.agent.plist"
 LABEL="com.typeshield.agent"
+UID_NUM="$(id -u)"
+DOMAIN="gui/$UID_NUM"
 LOG_OUT="$HOME/Library/Logs/typeshield.out.log"
 LOG_ERR="$HOME/Library/Logs/typeshield.err.log"
 
@@ -12,10 +14,10 @@ TypeShield Control Utility
 Usage: typeshieldctl [command]
 
 Commands:
-  start       Load and start TypeShield
-  stop        Unload (pause) TypeShield
-  restart     Reload TypeShield (after editing plist)
-  status      Show whether it's running and current args
+  start       Register and start TypeShield
+  stop        Stop and unload TypeShield until started again or next login
+  restart     Restart TypeShield (after editing the plist)
+  status      Show registration and process state
   logs        Tail logs (Ctrl+C to stop)
   edit        Edit LaunchAgent plist (auto-restarts if loaded & changed)
   path        Show where the plist and binary live
@@ -23,27 +25,161 @@ Commands:
 EOF
 }
 
-hash_file() {
-  if command -v md5 >/dev/null 2>&1; then md5 -q "$1"
-  elif command -v shasum >/dev/null 2>&1; then shasum "$1" | awk '{print $1}'
-  else echo "nohash"
+diagnostics() {
+  local action="$1" executable="$2" status="$3" output="$4"
+  echo "LaunchAgent operation failed: $action" >&2
+  echo "  Service label: $LABEL" >&2
+  echo "  Executable: $executable" >&2
+  echo "  Exit status: $status" >&2
+  [ -z "$output" ] || echo "  launchctl output: $output" >&2
+  echo "Check the plist with: plutil -lint \"$PLIST\"" >&2
+  echo "Inspect registration with: launchctl print $DOMAIN/$LABEL" >&2
+  echo "Inspect disabled state with: launchctl print-disabled $DOMAIN" >&2
+  echo "Review logs: $LOG_ERR" >&2
+  echo "An error status of 5 alone does not establish that the plist is malformed." >&2
+}
+
+plist_value() {
+  plutil -extract "$2" raw -o - "$1"
+}
+
+validate_plist() {
+  local label executable stdout_path stderr_path
+  if ! plutil -lint "$PLIST"; then
+    echo "Invalid LaunchAgent plist: $PLIST" >&2
+    return 1
+  fi
+  label="$(plist_value "$PLIST" Label)" || {
+    echo "LaunchAgent plist has no readable Label: $PLIST" >&2
+    return 1
+  }
+  executable="$(plist_value "$PLIST" ProgramArguments.0)" || {
+    echo "LaunchAgent plist has no ProgramArguments executable: $PLIST" >&2
+    return 1
+  }
+  stdout_path="$(plist_value "$PLIST" StandardOutPath)" || {
+    echo "LaunchAgent plist has no StandardOutPath: $PLIST" >&2
+    return 1
+  }
+  stderr_path="$(plist_value "$PLIST" StandardErrorPath)" || {
+    echo "LaunchAgent plist has no StandardErrorPath: $PLIST" >&2
+    return 1
+  }
+  if [ "$label" != "$LABEL" ]; then
+    echo "Expected service label $LABEL, found $label in $PLIST" >&2
+    return 1
+  fi
+  case "$executable:$stdout_path:$stderr_path" in
+    /*:/*:/*) ;;
+    *)
+      echo "Executable and log paths must be absolute in $PLIST" >&2
+      return 1
+      ;;
+  esac
+  if [ ! -x "$executable" ]; then
+    echo "TypeShield executable is missing or not executable: $executable" >&2
+    return 1
   fi
 }
 
-is_loaded() {
-  launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+is_registered() {
+  launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
+}
+
+get_service_output() {
+  launchctl print "$DOMAIN/$LABEL" 2>&1
+}
+
+get_executable() {
+  if [ -f "$PLIST" ]; then
+    plist_value "$PLIST" ProgramArguments.0 2>/dev/null || echo "(unavailable)"
+  else
+    echo "(plist missing)"
+  fi
 }
 
 start() {
+  local executable output status
   echo "Starting TypeShield..."
-  launchctl load -w "$PLIST"
-  sleep 0.3
-  status
+  if [ ! -f "$PLIST" ]; then
+    echo "Missing LaunchAgent plist: $PLIST" >&2
+    echo "Run scripts/install-launchagent to install it." >&2
+    return 1
+  fi
+  validate_plist
+  executable="$(get_executable)"
+
+  if output="$(launchctl enable "$DOMAIN/$LABEL" 2>&1)"; then
+    :
+  else
+    status=$?
+    diagnostics "enable" "$executable" "$status" "$output"
+    return "$status"
+  fi
+
+  if is_registered; then
+    echo "Service is already registered; skipping duplicate bootstrap."
+  else
+    if output="$(launchctl bootstrap "$DOMAIN" "$PLIST" 2>&1)"; then
+      :
+    else
+      status=$?
+      if is_registered; then
+        echo "Bootstrap reported an error, but the service is now registered."
+      else
+        diagnostics "bootstrap" "$executable" "$status" "$output"
+        return "$status"
+      fi
+    fi
+  fi
+
+  if output="$(launchctl kickstart "$DOMAIN/$LABEL" 2>&1)"; then
+    :
+  else
+    status=$?
+    diagnostics "kickstart" "$executable" "$status" "$output"
+    return "$status"
+  fi
+
+  local service_output pid
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if service_output="$(get_service_output)"; then
+      pid="$(printf '%s\n' "$service_output" | awk '$1 == "pid" && $2 == "=" { gsub(/;/, "", $3); print $3; exit }')"
+      case "$pid" in
+        ''|0) ;;
+        *)
+          echo "TypeShield is running (PID $pid)."
+          return 0
+          ;;
+      esac
+    fi
+    sleep 0.5
+  done
+  diagnostics "startup verification" "$executable" 1 "$service_output"
+  echo "The service is registered, but no running process was observed." >&2
+  return 1
 }
 
 stop() {
+  local executable output status
+  executable="$(get_executable)"
+  if ! is_registered; then
+    echo "TypeShield is not registered; nothing to stop."
+    return 0
+  fi
+
   echo "Stopping TypeShield..."
-  launchctl unload "$PLIST" 2>/dev/null || echo "Not loaded."
+  if output="$(launchctl bootout "$DOMAIN/$LABEL" 2>&1)"; then
+    echo "TypeShield stopped and unloaded."
+  else
+    status=$?
+    if ! is_registered; then
+      echo "Service was already unloaded."
+      return 0
+    fi
+    diagnostics "bootout" "$executable" "$status" "$output"
+    return "$status"
+  fi
 }
 
 restart() {
@@ -53,15 +189,35 @@ restart() {
 }
 
 status() {
-  if ! is_loaded; then
-    echo "TypeShield is not loaded."
+  local output state pid executable
+  executable="$(get_executable)"
+  if output="$(get_service_output)"; then
+    :
+  else
+    if [ -f "$PLIST" ]; then
+      echo "TypeShield is not registered (plist is installed but unloaded)."
+    else
+      echo "TypeShield is not registered and its plist is missing."
+    fi
+    echo "Executable: $executable"
     return 0
   fi
-  local state
-  state=$(launchctl print "gui/$(id -u)/$LABEL" | grep "state" | awk '{print $3}')
-  echo "State: $state"
-  echo "Program arguments:"
-  launchctl print "gui/$(id -u)/$LABEL" | grep -A7 'program ='
+
+  state="$(printf '%s\n' "$output" | awk '$1 == "state" && $2 == "=" { $1 = ""; $2 = ""; sub(/^[[:space:]]+/, ""); sub(/;$/, ""); print; exit }')"
+  pid="$(printf '%s\n' "$output" | awk '$1 == "pid" && $2 == "=" { gsub(/;/, "", $3); print $3; exit }')"
+  if [ -n "$pid" ] && [ "$pid" != "0" ]; then
+    echo "TypeShield is registered and running (PID $pid; state: ${state:-unknown})."
+  else
+    echo "TypeShield is registered but not running (state: ${state:-unknown})."
+  fi
+  echo "Executable: $executable"
+  if [ -f "$PLIST" ]; then
+    echo "Program arguments (plist):"
+    plutil -extract ProgramArguments json -o - "$PLIST"
+  else
+    echo "Program and arguments (launchd):"
+    printf '%s\n' "$output" | grep -E '^[[:space:]]*(program|arguments) =' || true
+  fi
 }
 
 logs() {
@@ -71,29 +227,35 @@ logs() {
   tail -f "$LOG_OUT" "$LOG_ERR"
 }
 
+hash_file() {
+  if command -v md5 >/dev/null 2>&1; then md5 -q "$1"
+  elif command -v shasum >/dev/null 2>&1; then shasum "$1" | awk '{print $1}'
+  else echo "nohash"
+  fi
+}
+
 edit() {
   if [ ! -f "$PLIST" ]; then
-    echo "Missing plist: $PLIST"
+    echo "Missing plist: $PLIST" >&2
     exit 1
   fi
 
-  local was_loaded=0
-  if is_loaded; then
-    was_loaded=1
-    echo "TypeShield currently loaded; will restart if you save changes."
+  local was_registered=0 before after
+  if is_registered; then
+    was_registered=1
+    echo "TypeShield currently registered; will restart if you save changes."
   else
-    echo "TypeShield not loaded; changes will not auto-start."
+    echo "TypeShield not registered; changes will not auto-start."
   fi
 
-  local before after
-  before=$(hash_file "$PLIST")
+  before="$(hash_file "$PLIST")"
   echo "Opening plist in TextEdit (close when done)..."
   open -W -e "$PLIST"
-  after=$(hash_file "$PLIST")
+  after="$(hash_file "$PLIST")"
 
   if [ "$before" != "$after" ]; then
     echo "Detected changes."
-    if [ "$was_loaded" -eq 1 ]; then
+    if [ "$was_registered" -eq 1 ]; then
       restart
     else
       echo "Plist updated. Run 'typeshieldctl start' when ready."
@@ -106,9 +268,9 @@ edit() {
 path_cmd() {
   echo "Plist: $PLIST"
   if [ -f "$PLIST" ]; then
-    local bin
-    bin=$(plutil -extract ProgramArguments xml1 -o - "$PLIST" 2>/dev/null | awk -F'[<>]' '/string/{print $3}' | head -n1)
-    [ -n "${bin:-}" ] && echo "Binary: $bin"
+    local executable
+    executable="$(get_executable)"
+    [ -n "$executable" ] && echo "Binary: $executable"
   fi
 }
 
@@ -120,5 +282,6 @@ case "${1:-help}" in
   logs)    logs ;;
   edit)    edit ;;
   path)    path_cmd ;;
-  help|*)  usage ;;
+  help)    usage ;;
+  *)       usage >&2; exit 2 ;;
 esac

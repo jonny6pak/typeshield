@@ -8,7 +8,7 @@
   Before installing manually, replace __HOME__ with your absolute home path,
   for example: /Users/yourname
 
-  If you use extras/install.sh, that script performs the replacement automatically.
+  scripts/install-launchagent performs the replacement automatically.
 -->
 <plist version="1.0">
 <dict>
@@ -18,12 +18,12 @@
   <key>ProgramArguments</key>
   <array>
     <string>/usr/local/bin/typeshield</string>
-    <string>--block-ms</string><string>300</string>
-    <string>--grace-ms</string><string>45</string>
+    <string>--block-ms</string>
+    <string>250</string>
+    <string>--grace-ms</string>
+    <string>45</string>
     <string>--lock-cursor</string>
     <!-- Add --freeze-cursor if desired, but --lock-cursor is usually the stronger fix. -->
-    <!-- Remove --verbose after testing to reduce log output. -->
-    <string>--verbose</string>
   </array>
 
   <key>RunAtLoad</key><true/>

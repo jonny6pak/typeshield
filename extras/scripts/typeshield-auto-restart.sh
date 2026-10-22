@@ -4,7 +4,7 @@ set -euo pipefail
 TS_LABEL="com.typeshield.agent"
 TS_PLIST="$HOME/Library/LaunchAgents/com.typeshield.agent.plist"
 TS_BIN="/usr/local/bin/typeshield"
-TSCTL="/usr/local/bin/typeshieldctl"
+TSCTL="$HOME/Library/Scripts/typeshieldctl"
 
 # Restart throttling: do not restart more often than every 60 seconds
 STATE_DIR="$HOME/Library/Caches/TypeShield"

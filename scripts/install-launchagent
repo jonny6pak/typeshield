@@ -3,26 +3,163 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$ROOT_DIR/Resources/com.typeshield.agent.plist"
-DEST="$HOME/Library/LaunchAgents/com.typeshield.agent.plist"
+AGENTS_DIR="$HOME/Library/LaunchAgents"
+DEST="$AGENTS_DIR/com.typeshield.agent.plist"
+LABEL="com.typeshield.agent"
+UID_NUM="$(id -u)"
+DOMAIN="gui/$UID_NUM"
+TEMP_PLIST=""
+
+cleanup() {
+  if [ -n "$TEMP_PLIST" ] && [ -e "$TEMP_PLIST" ]; then
+    rm -f "$TEMP_PLIST"
+  fi
+}
+trap cleanup EXIT
+
+diagnostics() {
+  echo "LaunchAgent operation failed: $1" >&2
+  echo "  Service label: $LABEL" >&2
+  echo "  Executable: $2" >&2
+  echo "  Exit status: $3" >&2
+  if [ -n "$4" ]; then
+    echo "  launchctl output: $4" >&2
+  fi
+  echo "Check the plist with: plutil -lint \"$DEST\"" >&2
+  echo "Inspect registration with: launchctl print $DOMAIN/$LABEL" >&2
+  echo "Inspect disabled state with: launchctl print-disabled $DOMAIN" >&2
+  echo "Review logs: $HOME/Library/Logs/typeshield.err.log" >&2
+  echo "An error status of 5 alone does not establish that the plist is malformed." >&2
+}
+
+plist_value() {
+  plutil -extract "$2" raw -o - "$1"
+}
+
+validate_plist() {
+  local file="$1" label executable stdout_path stderr_path
+  if ! plutil -lint "$file"; then
+    echo "Invalid LaunchAgent plist: $file" >&2
+    return 1
+  fi
+
+  label="$(plist_value "$file" Label)" || {
+    echo "LaunchAgent plist has no readable Label: $file" >&2
+    return 1
+  }
+  executable="$(plist_value "$file" ProgramArguments.0)" || {
+    echo "LaunchAgent plist has no ProgramArguments executable: $file" >&2
+    return 1
+  }
+  stdout_path="$(plist_value "$file" StandardOutPath)" || {
+    echo "LaunchAgent plist has no StandardOutPath: $file" >&2
+    return 1
+  }
+  stderr_path="$(plist_value "$file" StandardErrorPath)" || {
+    echo "LaunchAgent plist has no StandardErrorPath: $file" >&2
+    return 1
+  }
+  if [ "$label" != "$LABEL" ]; then
+    echo "Expected service label $LABEL, found $label in $file" >&2
+    return 1
+  fi
+  case "$executable:$stdout_path:$stderr_path" in
+    /*:/*:/*) ;;
+    *)
+      echo "Executable and log paths must be absolute in $file" >&2
+      return 1
+      ;;
+  esac
+  if [ ! -x "$executable" ]; then
+    echo "TypeShield executable is missing or not executable: $executable" >&2
+    return 1
+  fi
+}
+
+is_registered() {
+  launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1
+}
 
 if [ ! -f "$TEMPLATE" ]; then
   echo "Missing template: $TEMPLATE" >&2
   exit 1
 fi
 
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+mkdir -p "$AGENTS_DIR" "$HOME/Library/Logs"
 
-sed "s#__HOME__#$HOME#g" "$TEMPLATE" > "$DEST"
-chmod 644 "$DEST"
+if [ -e "$DEST" ]; then
+  echo "Keeping existing LaunchAgent configuration: $DEST"
+  echo "Existing ProgramArguments are preserved; edit the plist to change them."
+  validate_plist "$DEST"
+else
+  escaped_home="$(printf '%s\n' "$HOME" | sed 's/[\\&#]/\\&/g')"
+  TEMP_PLIST="$(mktemp "$AGENTS_DIR/.com.typeshield.agent.XXXXXX")"
+  sed "s#__HOME__#$escaped_home#g" "$TEMPLATE" > "$TEMP_PLIST"
+  chmod 644 "$TEMP_PLIST"
+  validate_plist "$TEMP_PLIST"
+  if ! ln "$TEMP_PLIST" "$DEST"; then
+    if [ -e "$DEST" ]; then
+      echo "A LaunchAgent appeared during installation; preserving it: $DEST"
+      validate_plist "$DEST"
+    else
+      echo "Could not create LaunchAgent file: $DEST" >&2
+      exit 1
+    fi
+  fi
+fi
 
-UID_NUM="$(id -u)"
-launchctl bootout "gui/$UID_NUM" "$DEST" >/dev/null 2>&1 || true
-launchctl bootstrap "gui/$UID_NUM" "$DEST"
-launchctl enable "gui/$UID_NUM/com.typeshield.agent"
-launchctl kickstart -k "gui/$UID_NUM/com.typeshield.agent"
+EXECUTABLE="$(plist_value "$DEST" ProgramArguments.0)"
+if enable_output="$(launchctl enable "$DOMAIN/$LABEL" 2>&1)"; then
+  :
+else
+  enable_status=$?
+  diagnostics "enable" "$EXECUTABLE" "$enable_status" "$enable_output"
+  exit "$enable_status"
+fi
 
-echo "Installed and started TypeShield LaunchAgent:"
-echo "  $DEST"
-echo ""
-echo "Verify with:"
-echo "  launchctl print gui/$(id -u)/com.typeshield.agent | head -n 40"
+if is_registered; then
+  echo "Service is already registered; skipping duplicate bootstrap."
+else
+  if bootstrap_output="$(launchctl bootstrap "$DOMAIN" "$DEST" 2>&1)"; then
+    :
+  else
+    bootstrap_status=$?
+    if is_registered; then
+      echo "Bootstrap reported an error, but $LABEL is now registered; treating it as an existing registration."
+    else
+      diagnostics "bootstrap" "$EXECUTABLE" "$bootstrap_status" "$bootstrap_output"
+      exit "$bootstrap_status"
+    fi
+  fi
+fi
+
+if kickstart_output="$(launchctl kickstart "$DOMAIN/$LABEL" 2>&1)"; then
+  :
+else
+  kickstart_status=$?
+  diagnostics "kickstart" "$EXECUTABLE" "$kickstart_status" "$kickstart_output"
+  exit "$kickstart_status"
+fi
+
+service_output=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if service_output="$(launchctl print "$DOMAIN/$LABEL" 2>&1)"; then
+    pid="$(printf '%s\n' "$service_output" | awk '$1 == "pid" && $2 == "=" { gsub(/;/, "", $3); print $3; exit }')"
+    case "$pid" in
+      ''|0) ;;
+      *)
+        echo "Installed and running TypeShield LaunchAgent:"
+        echo "  Label: $LABEL"
+        echo "  Executable: $EXECUTABLE"
+        echo "  PID: $pid"
+        echo "  Plist: $DEST"
+        exit 0
+        ;;
+    esac
+  fi
+  sleep 0.5
+done
+
+diagnostics "startup verification" "$EXECUTABLE" 1 "$service_output"
+echo "The service is registered, but no running process was observed. Check its stderr log and permissions." >&2
+exit 1
